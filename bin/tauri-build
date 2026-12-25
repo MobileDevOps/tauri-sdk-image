@@ -1,0 +1,268 @@
+#!/bin/bash
+# Builds the Android app of a Tauri 2 project: installs the JavaScript dependencies, creates
+# the Android project if needed, builds the .apk and .aab files and signs them.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: tauri-build [options] [<folder>] [-- <tauri android build arguments>]
+
+Builds the Android app of the Tauri 2 project into .apk and .aab files.
+
+<folder> is the folder of the app. Without it, tauri-build looks for the Tauri
+configuration (src-tauri/tauri.conf.json) in the current folder and its subfolders.
+
+Options:
+  --release              Build release files (default)
+  --debug                Build debug files, which you can install directly
+  --format <format>      apk, aab or both (default: both, for --debug: apk)
+  --target <arch>        aarch64, armv7, i686 or x86_64. Repeat it for more than
+                         one architecture (default: all four)
+  --split-per-abi        One file per architecture instead of one universal file
+  --output <folder>      Copy the files into this folder
+  --skip-install         Don't install the JavaScript dependencies
+  -h, --help             Show this help
+
+Release files are signed if you set these environment variables:
+  ANDROID_KEYSTORE_FILE       Path to the key store, or
+  ANDROID_KEYSTORE_BASE64     Content of the key store, base64 encoded
+  ANDROID_KEYSTORE_PASSWORD   Password of the key store
+  ANDROID_KEY_ALIAS           Alias of the key
+  ANDROID_KEY_PASSWORD        Password of the key (default: password of the key store)
+
+Arguments after -- go to "tauri android build", for example --features or --config.
+
+Keep these folders between CI runs to build faster: src-tauri/target, the Cargo
+registry ($CARGO_HOME/registry) and the Gradle cache (/root/.gradle)
+
+Examples:
+  tauri-build
+  tauri-build --format aab
+  tauri-build --debug --target aarch64
+  tauri-build --output dist-android apps/desktop
+  tauri-build -- --features beta
+USAGE
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nError: %s\n' "$1" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; exit 1; }
+
+release=true
+format=""
+targets=()
+split=false
+output=""
+install=true
+folder=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) release=true ;;
+    --debug) release=false ;;
+    --format) [ $# -gt 1 ] || fail "--format needs a value"; format="$2"; shift ;;
+    --target) [ $# -gt 1 ] || fail "--target needs an architecture"; targets+=("$2"); shift ;;
+    --split-per-abi) split=true ;;
+    --output) [ $# -gt 1 ] || fail "--output needs a folder"; output="$2"; shift ;;
+    --skip-install) install=false ;;
+    -h | --help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; fail "Unknown option: $1" ;;
+    *) [ -z "$folder" ] || fail "Only one folder is possible, got $folder and $1"; folder="$1" ;;
+  esac
+  shift
+done
+build_args=("$@")
+cwd="$(pwd -P)"
+
+if [ -z "$format" ]; then
+  if $release; then format="both"; else format="apk"; fi
+fi
+case "$format" in
+  apk | aab | both) ;;
+  *) fail "Unknown format: $format" "Use apk, aab or both." ;;
+esac
+for target in ${targets[@]+"${targets[@]}"}; do
+  case "$target" in
+    aarch64 | armv7 | i686 | x86_64) ;;
+    *) fail "Unknown target: $target" "Use aarch64, armv7, i686 or x86_64." ;;
+  esac
+done
+[ -z "$output" ] || output="$(realpath -m "$output")"
+
+# --- Find the project -------------------------------------------------------------------
+
+mount_hint=("Run the command in the folder of your app, and mount it with"
+  "-v \"\$PWD:/home/mobiledevops/app\" if you use docker run.")
+start="${folder:-.}"
+[ -d "$start" ] || fail "No folder $start" "${mount_hint[@]}"
+
+# Prints the Tauri configuration files below a folder
+find_configs() {
+  find "$1" -maxdepth "$2" \( -name node_modules -o -name target -o -name gen -o -name .git \) -prune -o \
+    -type f \( -name tauri.conf.json -o -name tauri.conf.json5 -o -name Tauri.toml \) -print 2> /dev/null | sort
+}
+mapfile -t configs < <(find_configs "$start" 2)
+[ ${#configs[@]} -gt 0 ] || mapfile -t configs < <(find_configs "$start" 5)
+[ ${#configs[@]} -gt 0 ] || fail "No Tauri project in $(realpath "$start"), there is no src-tauri/tauri.conf.json" \
+  "${mount_hint[@]}" \
+  "Create a new app with: npm create tauri-app@latest"
+[ ${#configs[@]} -eq 1 ] || fail "Found more than one Tauri project, add the folder of the one to build:" \
+  "${configs[@]/#/tauri-build }"
+
+tauri_dir="$(realpath "$(dirname "${configs[0]}")")"
+[ -f "$tauri_dir/Cargo.toml" ] || fail "No Cargo.toml next to ${configs[0]}"
+if grep -qE '^tauri[[:space:]]*=[[:space:]]*(\{[^}]*version[[:space:]]*=[[:space:]]*)?"[~^=]?1[.0-9]*"' "$tauri_dir/Cargo.toml"; then
+  fail "The project uses Tauri 1, which can't build Android apps" \
+    "Migrate it to Tauri 2: https://v2.tauri.app/start/migrate/from-tauri-1/"
+fi
+# The project folder contains src-tauri and the web app
+project="$tauri_dir"
+[ "$(basename "$tauri_dir")" != "src-tauri" ] || project="$(dirname "$tauri_dir")"
+cd "$project"
+
+# Lock files can be in a parent folder, if the project is part of a monorepo
+root="$project"
+pm=""
+if [ -f package.json ]; then
+  while [ ! -f "$root/package-lock.json" ] && [ ! -f "$root/yarn.lock" ] && [ ! -f "$root/pnpm-lock.yaml" ] \
+    && [ ! -f "$root/bun.lock" ] && [ ! -f "$root/bun.lockb" ]; do
+    if [ "$root" = "/" ]; then root="$project"; break; fi
+    root="$(dirname "$root")"
+  done
+  if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
+  elif [ -f "$root/yarn.lock" ]; then pm="yarn"
+  elif [ -f "$root/bun.lock" ] || [ -f "$root/bun.lockb" ]; then
+    [ -f "$root/package-lock.json" ] || fail "Bun is not part of the image" \
+      "Install it with: npm install --global bun" \
+      "Then run bun install, and tauri-build --skip-install"
+    pm="npm"
+  else pm="npm"; fi
+fi
+
+# --- Prepare signing --------------------------------------------------------------------
+
+keystore="${ANDROID_KEYSTORE_FILE:-}"
+temp="$(mktemp -d)"
+finish() {
+  local status=$?
+  rm -rf "$temp"
+  # The container runs as root. Give the created files to the owner of the project, so
+  # that they can be changed and deleted on a Linux host.
+  local owner
+  owner="$(stat -c %u:%g "$root")"
+  if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
+    find "$root" ${output:+"$output"} -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+sign=false
+if $release; then
+  if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+    keystore="$temp/release.keystore"
+    (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -di > "$keystore") 2> /dev/null \
+      || fail "ANDROID_KEYSTORE_BASE64 is not valid base64"
+  fi
+  if [ -n "$keystore" ]; then
+    [ -f "$keystore" ] || fail "Key store not found: $keystore"
+    [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || fail "ANDROID_KEYSTORE_PASSWORD is not set"
+    [ -n "${ANDROID_KEY_ALIAS:-}" ] || fail "ANDROID_KEY_ALIAS is not set"
+    export ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS
+    export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+    # Find a wrong password or alias before the build, not after it
+    keytool -list -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+      -alias "$ANDROID_KEY_ALIAS" > "$temp/keytool.log" 2>&1 \
+      || fail "Can't open the key \"$ANDROID_KEY_ALIAS\" in the key store" "$(tail -n 1 "$temp/keytool.log")"
+    keystore="$(realpath "$keystore")"
+    sign=true
+  fi
+fi
+
+# --- Build ------------------------------------------------------------------------------
+
+if [ -n "$pm" ] && $install; then
+  step "Installing dependencies with $pm"
+  cd "$root"
+  case "$pm" in
+    npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+    # CI=true: pnpm must not ask before it replaces node_modules
+    pnpm) CI=true pnpm install --frozen-lockfile ;;
+    yarn)
+      if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+      else yarn install --immutable; fi ;;
+  esac
+  cd "$project"
+fi
+
+# The Tauri CLI of the project, if it has one, otherwise the one of the image
+if [ -n "$pm" ] && { [ -x node_modules/.bin/tauri ] || [ -x "$root/node_modules/.bin/tauri" ]; }; then
+  case "$pm" in
+    npm) tauri=(npx --no -- tauri) ;;
+    pnpm) tauri=(pnpm exec tauri) ;;
+    yarn) tauri=(yarn tauri) ;;
+  esac
+else
+  tauri=(cargo tauri)
+fi
+
+if [ ! -d "$tauri_dir/gen/android" ]; then
+  step "Creating the Android project in ${tauri_dir#"$project"/}/gen/android"
+  "${tauri[@]}" android init --ci --skip-targets-install
+fi
+
+args=(android build --ci)
+$release || args+=(--debug)
+case "$format" in
+  apk) args+=(--apk) ;;
+  aab) args+=(--aab) ;;
+  both) args+=(--apk --aab) ;;
+esac
+for target in ${targets[@]+"${targets[@]}"}; do args+=(--target "$target"); done
+! $split || args+=(--split-per-abi)
+
+# Old files must not show up in the result
+outputs="$tauri_dir/gen/android/app/build/outputs"
+rm -rf "$outputs"
+
+if $release; then type="release"; else type="debug"; fi
+step "Building the Android app ($type, ${targets[*]:-all architectures}) with ${tauri[*]}"
+"${tauri[@]}" "${args[@]}" ${build_args[@]+"${build_args[@]}"}
+
+mapfile -t files < <(find "$outputs" -type f \( -path "*/apk/*/$type/*.apk" -o -path "*/bundle/*/*.aab" \) 2> /dev/null | sort)
+[ ${#files[@]} -gt 0 ] || fail "The build created no .apk or .aab file in $outputs"
+
+if $sign; then
+  step "Signing the files"
+  apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+  for i in "${!files[@]}"; do
+    file="${files[$i]}"
+    if [[ "$file" == *.aab ]]; then
+      # Replace the signature, if build.gradle.kts already signs the app bundle
+      zip -qd "$file" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" > /dev/null 2>&1 || true
+      jarsigner -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+        -keypass:env ANDROID_KEY_PASSWORD "$file" "$ANDROID_KEY_ALIAS" > /dev/null
+    else
+      signed="${file%.apk}"
+      signed="${signed%-unsigned}-signed.apk"
+      "$apksigner" sign --ks "$keystore" --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+        --ks-key-alias "$ANDROID_KEY_ALIAS" --key-pass env:ANDROID_KEY_PASSWORD \
+        --v4-signing-enabled false --out "$signed" "$file"
+      "$apksigner" verify "$signed"
+      files[i]="$signed"
+    fi
+  done
+fi
+
+if [ -n "$output" ]; then
+  mkdir -p "$output"
+  cp "${files[@]}" "$output/"
+  for i in "${!files[@]}"; do files[i]="$output/$(basename "${files[$i]}")"; done
+fi
+
+step "Done"
+for file in "${files[@]}"; do
+  printf '%s (%s)\n' "${file#"$cwd"/}" "$(du -h "$file" | cut -f1)"
+done
+if $release && ! $sign; then
+  echo "tauri-build didn't sign the release files, see tauri-build --help"
+fi
