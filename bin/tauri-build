@@ -73,6 +73,16 @@ done
 build_args=("$@")
 cwd="$(pwd -P)"
 
+# The signing settings go only to the signing tools, not to the install scripts of the
+# dependencies and the build
+keystore_file="${ANDROID_KEYSTORE_FILE:-}"
+keystore_base64="${ANDROID_KEYSTORE_BASE64:-}"
+store_pass="${ANDROID_KEYSTORE_PASSWORD:-}"
+key_alias="${ANDROID_KEY_ALIAS:-}"
+key_pass="${ANDROID_KEY_PASSWORD:-$store_pass}"
+unset ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+with_passwords() { ANDROID_KEYSTORE_PASSWORD="$store_pass" ANDROID_KEY_PASSWORD="$key_pass" "$@"; }
+
 if [ -z "$format" ]; then
   if $release; then format="both"; else format="apk"; fi
 fi
@@ -97,7 +107,7 @@ start="${folder:-.}"
 
 # Prints the Tauri configuration files below a folder
 find_configs() {
-  find "$1" -maxdepth "$2" \( -name node_modules -o -name target -o -name gen -o -name .git \) -prune -o \
+  find "$1" -mindepth 1 -maxdepth "$2" \( -name node_modules -o -name target -o -name gen -o -name .git \) -prune -o \
     -type f \( -name tauri.conf.json -o -name tauri.conf.json5 -o -name Tauri.toml \) -print 2> /dev/null | sort
 }
 mapfile -t configs < <(find_configs "$start" 2)
@@ -105,8 +115,18 @@ mapfile -t configs < <(find_configs "$start" 2)
 [ ${#configs[@]} -gt 0 ] || fail "No Tauri project in $(realpath "$start"), there is no src-tauri/tauri.conf.json" \
   "${mount_hint[@]}" \
   "Create a new app with: npm create tauri-app@latest"
-[ ${#configs[@]} -eq 1 ] || fail "Found more than one Tauri project, add the folder of the one to build:" \
-  "${configs[@]/#/tauri-build }"
+# Prints the folder of the app for the folder of the Tauri configuration: the parent of
+# src-tauri
+app_folder() {
+  local dir="$1"
+  [ "$(basename "$dir")" != "src-tauri" ] || dir="$(dirname "$dir")"
+  echo "${dir#./}"
+}
+if [ ${#configs[@]} -gt 1 ]; then
+  hints=()
+  for config in "${configs[@]}"; do hints+=("tauri-build $(app_folder "$(dirname "$config")")"); done
+  fail "Found more than one Tauri project, add the folder of the one to build:" "${hints[@]}"
+fi
 
 tauri_dir="$(realpath "$(dirname "${configs[0]}")")"
 [ -f "$tauri_dir/Cargo.toml" ] || fail "No Cargo.toml next to ${configs[0]}"
@@ -115,8 +135,7 @@ if grep -qE '^tauri[[:space:]]*=[[:space:]]*(\{[^}]*version[[:space:]]*=[[:space
     "Migrate it to Tauri 2: https://v2.tauri.app/start/migrate/from-tauri-1/"
 fi
 # The project folder contains src-tauri and the web app
-project="$tauri_dir"
-[ "$(basename "$tauri_dir")" != "src-tauri" ] || project="$(dirname "$tauri_dir")"
+project="$(app_folder "$tauri_dir")"
 cd "$project"
 
 # Lock files can be in a parent folder, if the project is part of a monorepo
@@ -131,7 +150,7 @@ if [ -f package.json ]; then
   if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
   elif [ -f "$root/yarn.lock" ]; then pm="yarn"
   elif [ -f "$root/bun.lock" ] || [ -f "$root/bun.lockb" ]; then
-    [ -f "$root/package-lock.json" ] || fail "Bun is not part of the image" \
+    [ -f "$root/package-lock.json" ] || ! $install || fail "Bun is not part of the image" \
       "Install it with: npm install --global bun" \
       "Then run bun install, and tauri-build --skip-install"
     pm="npm"
@@ -140,7 +159,7 @@ fi
 
 # --- Prepare signing --------------------------------------------------------------------
 
-keystore="${ANDROID_KEYSTORE_FILE:-}"
+keystore="$keystore_file"
 temp="$(mktemp -d)"
 finish() {
   local status=$?
@@ -158,23 +177,25 @@ trap finish EXIT
 
 sign=false
 if $release; then
-  if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+  if [ -n "$keystore_base64" ]; then
     keystore="$temp/release.keystore"
-    (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -di > "$keystore") 2> /dev/null \
+    (umask 077 && printf '%s' "$keystore_base64" | tr -d ' \r\n' | base64 -d > "$keystore") 2> /dev/null \
       || fail "ANDROID_KEYSTORE_BASE64 is not valid base64"
   fi
   if [ -n "$keystore" ]; then
     [ -f "$keystore" ] || fail "Key store not found: $keystore"
-    [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || fail "ANDROID_KEYSTORE_PASSWORD is not set"
-    [ -n "${ANDROID_KEY_ALIAS:-}" ] || fail "ANDROID_KEY_ALIAS is not set"
-    export ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS
-    export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+    [ -n "$store_pass" ] || fail "ANDROID_KEYSTORE_PASSWORD is not set"
+    [ -n "$key_alias" ] || fail "ANDROID_KEY_ALIAS is not set"
     # Find a wrong password or alias before the build, not after it
-    keytool -list -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
-      -alias "$ANDROID_KEY_ALIAS" > "$temp/keytool.log" 2>&1 \
-      || fail "Can't open the key \"$ANDROID_KEY_ALIAS\" in the key store" "$(tail -n 1 "$temp/keytool.log")"
+    with_passwords keytool -certreq -keystore "$keystore" -alias "$key_alias" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+      -keypass:env ANDROID_KEY_PASSWORD -file "$temp/check.csr" > "$temp/keytool.log" 2>&1 \
+      || fail "Can't open the key \"$key_alias\" in the key store" "$(tail -n 1 "$temp/keytool.log")"
     keystore="$(realpath "$keystore")"
     sign=true
+  elif [ -n "$store_pass" ] || [ -n "$key_alias" ]; then
+    # A missing secret in CI must not create unsigned files without an error
+    fail "ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_FILE is not set" \
+      "The other signing variables are set, but tauri-build has no key store to sign with."
   fi
 fi
 
@@ -195,7 +216,11 @@ if [ -n "$pm" ] && $install; then
 fi
 
 # The Tauri CLI of the project, if it has one, otherwise the one of the image
-if [ -n "$pm" ] && { [ -x node_modules/.bin/tauri ] || [ -x "$root/node_modules/.bin/tauri" ]; }; then
+has_cli() {
+  node -e 'const p = require(process.argv[1]); process.exit({ ...p.dependencies, ...p.devDependencies }["@tauri-apps/cli"] ? 0 : 1)' \
+    "$project/package.json"
+}
+if [ -n "$pm" ] && has_cli; then
   case "$pm" in
     npm) tauri=(npx --no -- tauri) ;;
     pnpm) tauri=(pnpm exec tauri) ;;
@@ -239,13 +264,14 @@ if $sign; then
     if [[ "$file" == *.aab ]]; then
       # Replace the signature, if build.gradle.kts already signs the app bundle
       zip -qd "$file" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" > /dev/null 2>&1 || true
-      jarsigner -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
-        -keypass:env ANDROID_KEY_PASSWORD "$file" "$ANDROID_KEY_ALIAS" > /dev/null
+      with_passwords jarsigner -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+        -keypass:env ANDROID_KEY_PASSWORD "$file" "$key_alias" > "$temp/jarsigner.log" 2>&1 \
+        || fail "jarsigner can't sign $file" "$(tail -n 3 "$temp/jarsigner.log")"
     else
       signed="${file%.apk}"
       signed="${signed%-unsigned}-signed.apk"
-      "$apksigner" sign --ks "$keystore" --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
-        --ks-key-alias "$ANDROID_KEY_ALIAS" --key-pass env:ANDROID_KEY_PASSWORD \
+      with_passwords "$apksigner" sign --ks "$keystore" --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+        --ks-key-alias "$key_alias" --key-pass env:ANDROID_KEY_PASSWORD \
         --v4-signing-enabled false --out "$signed" "$file"
       "$apksigner" verify "$signed"
       files[i]="$signed"

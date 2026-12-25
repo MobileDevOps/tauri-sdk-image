@@ -29,6 +29,9 @@ fi
 apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
 keytool -genkeypair -noprompt -keystore /tmp/release.keystore -alias upload -keyalg RSA -keysize 2048 \
   -validity 1 -dname "CN=tauri-sdk-image test" -storepass test-store-pass -keypass test-store-pass
+# JKS key stores can have another password for the key
+keytool -genkeypair -noprompt -storetype JKS -keystore /tmp/release.jks -alias upload -keyalg RSA -keysize 2048 \
+  -validity 1 -dname "CN=tauri-sdk-image jks" -storepass test-store-pass -keypass test-key-pass 2> /dev/null
 
 # --- A new app with npm, the same way as in the README ----------------------------------
 
@@ -37,14 +40,21 @@ npx --yes "create-tauri-app@$CREATE_TAURI_APP_VERSION" sample --template vanilla
   --identifier net.mobiledevops.sample --yes
 cd sample
 
-# Signed release build for all architectures, with the key store from a CI secret
+# Signed release build for all architectures, with the key store from a CI secret. The
+# frontend build saves its environment, which must not contain the signing settings.
 ANDROID_KEYSTORE_BASE64="$(base64 -w0 /tmp/release.keystore)" ANDROID_KEYSTORE_PASSWORD=test-store-pass \
-  ANDROID_KEY_ALIAS=upload tauri-build 2>&1 | tee /tmp/build.log
+  ANDROID_KEY_ALIAS=upload tauri-build -- --config '{"build":{"beforeBuildCommand":"env > /tmp/build-env.txt"}}' \
+  2>&1 | tee /tmp/build.log
 out="src-tauri/gen/android/app/build/outputs"
 apk="$out/apk/universal/release/app-universal-release-signed.apk"
 aab="$out/bundle/universalRelease/app-universal-release.aab"
 grep -q "Creating the Android project" /tmp/build.log
 grep -q "with npx --no -- tauri" /tmp/build.log
+test -s /tmp/build-env.txt
+if grep -E "ANDROID_KEY|test-store-pass" /tmp/build-env.txt /tmp/build.log; then
+  echo "The build could read the signing settings" >&2
+  exit 1
+fi
 
 # The APK has to be signed with the key and contain the Rust library for all architectures
 "$apksigner" verify --print-certs "$apk" | grep "CN=tauri-sdk-image test"
@@ -62,12 +72,20 @@ if find . -path ./node_modules -prune -o \( -name '*.keystore' -o -name '*.jks' 
   exit 1
 fi
 
-# Split APKs, signed with the key store from a file, into an output folder
-ANDROID_KEYSTORE_FILE=/tmp/release.keystore ANDROID_KEYSTORE_PASSWORD=test-store-pass ANDROID_KEY_ALIAS=upload \
-  tauri-build --skip-install --format apk --split-per-abi --target aarch64 --target armv7 --output /tmp/split
-"$apksigner" verify /tmp/split/app-arm64-release-signed.apk
+# Split APKs, signed with a JKS key store from a file, into an output folder. npm ci
+# installs the dependencies from the lock file of the first build. The project belongs to
+# another user, like a mounted folder on a Linux host, and has to keep that owner.
+chown -R 1000:1000 "$HOME/app/sample"
+ANDROID_KEYSTORE_FILE=/tmp/release.jks ANDROID_KEYSTORE_PASSWORD=test-store-pass ANDROID_KEY_ALIAS=upload \
+  ANDROID_KEY_PASSWORD=test-key-pass \
+  tauri-build --format apk --split-per-abi --target aarch64 --target armv7 --output /tmp/split
+"$apksigner" verify --print-certs /tmp/split/app-arm64-release-signed.apk | grep "CN=tauri-sdk-image jks"
 "$apksigner" verify /tmp/split/app-arm-release-signed.apk
 test "$(find /tmp/split -name '*.apk' | wc -l)" -eq 2
+if find "$HOME/app/sample" -user 0 | grep -m 5 .; then
+  echo "tauri-build left files of root in the project" >&2
+  exit 1
+fi
 
 # Release build without a key store: unsigned, with a hint
 tauri-build --skip-install --format aab --target x86_64 2>&1 | tee /tmp/unsigned.log
@@ -82,6 +100,22 @@ if ls /tmp/debug/*.aab > /dev/null 2>&1; then
   echo "tauri-build --debug created an .aab file" >&2
   exit 1
 fi
+
+# --- New apps with pnpm and Yarn ---------------------------------------------------------
+
+# Both share the compiled Rust dependencies
+export CARGO_TARGET_DIR=/tmp/target-js
+for manager in pnpm yarn; do
+  npx --yes "create-tauri-app@$CREATE_TAURI_APP_VERSION" "$manager-sample" --template vanilla --manager "$manager" \
+    --identifier "net.mobiledevops.$manager" --yes
+  # The lock file selects the package manager
+  (cd "$manager-sample" && "$manager" install)
+  tauri-build --debug --target aarch64 "$manager-sample" 2>&1 | tee "/tmp/$manager.log"
+  grep -q "Installing dependencies with $manager" "/tmp/$manager.log"
+  grep -qE "with (pnpm exec|yarn) tauri" "/tmp/$manager.log"
+  test -s "$manager-sample/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk"
+done
+unset CARGO_TARGET_DIR
 
 # --- A new app without JavaScript, built with cargo tauri of the image ------------------
 
@@ -111,6 +145,23 @@ expect_error "Can't open the key" env ANDROID_KEYSTORE_FILE=/tmp/release.keystor
   ANDROID_KEYSTORE_PASSWORD=wrong-pass ANDROID_KEY_ALIAS=upload tauri-build --skip-install sample
 expect_error "ANDROID_KEY_ALIAS is not set" env ANDROID_KEYSTORE_FILE=/tmp/release.keystore \
   ANDROID_KEYSTORE_PASSWORD=test-store-pass tauri-build --skip-install sample
+expect_error "Can't open the key" env ANDROID_KEYSTORE_FILE=/tmp/release.jks ANDROID_KEYSTORE_PASSWORD=test-store-pass \
+  ANDROID_KEY_ALIAS=upload ANDROID_KEY_PASSWORD=wrong-pass tauri-build --skip-install sample
+# A missing key store secret must not create unsigned files
+expect_error "ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_FILE is not set" env ANDROID_KEYSTORE_BASE64= \
+  ANDROID_KEYSTORE_PASSWORD=test-store-pass ANDROID_KEY_ALIAS=upload tauri-build --skip-install sample
+expect_error "is not valid base64" env ANDROID_KEYSTORE_BASE64="not base64!" ANDROID_KEYSTORE_PASSWORD=test-store-pass \
+  ANDROID_KEY_ALIAS=upload tauri-build --skip-install sample
+
+# Bun projects need --skip-install
+mkdir -p /tmp/bun/src-tauri
+cp sample/package.json /tmp/bun/
+touch /tmp/bun/bun.lock
+cp sample/src-tauri/tauri.conf.json sample/src-tauri/Cargo.toml /tmp/bun/src-tauri/
+expect_error "Bun is not part of the image" tauri-build /tmp/bun
+# With --skip-install, the next check after the package manager stops it
+expect_error "ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_FILE is not set" env ANDROID_KEY_ALIAS=upload \
+  tauri-build --skip-install /tmp/bun
 
 mkdir -p /tmp/v1/src-tauri
 echo '{}' > /tmp/v1/src-tauri/tauri.conf.json

@@ -27,11 +27,17 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v7
+      # The image has to build without emulation, as in the release workflow
+      - name: Build image
+        run: make build
       # The NDK and some build tools exist for x86_64 only, see "Run it on arm64" in README.md
       - name: Set up x86_64 emulation
         if: runner.arch == 'ARM64'
-        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: amd64
       - run: make test

@@ -86,7 +86,12 @@ Set these environment variables, and `tauri-build` signs the release APK and AAB
 | `ANDROID_KEY_ALIAS` | Alias of the key |
 | `ANDROID_KEY_PASSWORD` | Password of the key, if it differs from the password of the key store |
 
-`base64 < upload-keystore.jks | tr -d '\n'` prints the value for `ANDROID_KEYSTORE_BASE64`. `tauri-build` writes the key store into a temporary folder and deletes it at the end. A wrong password or alias stops the command before the build starts.
+`base64 < upload-keystore.jks | tr -d '\n'` prints the value for `ANDROID_KEYSTORE_BASE64`. A wrong password or alias stops the command before the build starts, and so does a password or alias without a key store, for example when a CI secret is missing.
+
+Your secrets stay out of your project and the build:
+
+- `tauri-build` writes the key store into a temporary folder and deletes it at the end.
+- It removes the variables from its environment before it installs the dependencies, so that install scripts, your `beforeBuildCommand` and Gradle can't read them. Only `keytool`, `apksigner` and `jarsigner` get the passwords.
 
 Signed APKs end with `-signed.apk`, for example `app-universal-release-signed.apk`. App bundles keep their name.
 
