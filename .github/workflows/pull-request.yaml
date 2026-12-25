@@ -31,10 +31,8 @@ jobs:
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v7
-      # The image has to build without emulation, as in the release workflow
-      - name: Build image
-        run: make build
-      # The NDK and some build tools exist for x86_64 only, see "Run it on arm64" in README.md
+      # sdkmanager, the NDK and some build tools exist for x86_64 only, see "Run it on arm64"
+      # in README.md
       - name: Set up x86_64 emulation
         if: runner.arch == 'ARM64'
         uses: docker/setup-qemu-action@v4

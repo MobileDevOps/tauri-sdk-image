@@ -8,7 +8,7 @@ The image contains the command `tauri-build` (source: `bin/tauri-build`). It fin
 
 ## Conventions
 
-- The image is for `linux/amd64` and `linux/arm64`. Google publishes the stable NDK for Linux on x86_64 only, so arm64 hosts run its compiler and linker with x86_64 emulation (the arm64 CI jobs install it with `tonistiigi/binfmt`). Nothing in the Dockerfile may run an x86_64 binary: the release builds arm64 natively, without emulation.
+- The image is for `linux/amd64` and `linux/arm64`. Google publishes the stable NDK for Linux on x86_64 only, so arm64 hosts run its compiler and linker with x86_64 emulation (the arm64 CI jobs install it with `tonistiigi/binfmt`). `sdkmanager` of the base image runs the Android CLI, which exists for x86_64 only, so the arm64 build needs the emulation too (the release workflow sets up QEMU on the arm64 runner). Keep everything else native.
 - Pin every version. Verify downloads with a checksum; sdkmanager verifies the NDK.
 - Rust is in `/usr/local/rustup` and `/usr/local/cargo`, not in `$HOME`: GitHub Actions sets another `HOME` in job containers. The Cargo registry must not stay in an image layer.
 - `tauri-build` prefers the Tauri CLI of the project (`@tauri-apps/cli` in `node_modules`) and falls back to `cargo tauri` of the image.

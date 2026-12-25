@@ -236,7 +236,7 @@ In GitHub Actions, cache the folders with [actions/cache](https://github.com/act
 
 The image is available for `linux/amd64` and `linux/arm64`. Docker selects the right one for your machine. Rust compiles natively on arm64.
 
-Google publishes the stable NDK and some Android build tools for Linux on x86_64 only. Tauri uses the compiler and linker of the NDK. The arm64 image contains the libraries for these tools, but your host has to emulate x86_64:
+Google publishes the stable NDK, some Android build tools and `sdkmanager` for Linux on x86_64 only. Tauri uses the compiler and linker of the NDK. The arm64 image contains the libraries for these tools, but your host has to emulate x86_64:
 
 - **Docker Desktop on a Mac:** works by default.
 - **Linux on arm64**, for example the `ubuntu-24.04-arm` runners of GitHub: install the emulation once with

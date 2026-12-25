@@ -19,7 +19,8 @@ ENV RUSTUP_CHECKSUM_AMD64="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f
 ENV RUSTUP_CHECKSUM_ARM64="62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
 
 # Android NDK, which compiles and links the Rust code of the app. sdkmanager verifies the
-# download. Google publishes the stable NDK for Linux on x86_64 only.
+# download. Google publishes the stable NDK for Linux on x86_64 only. sdkmanager runs the
+# Android CLI, which exists for x86_64 only as well.
 # https://developer.android.com/ndk/downloads
 ENV NDK_VERSION="30.0.16248370"
 
@@ -42,7 +43,8 @@ ENV PATH="$CARGO_HOME/bin:$PATH"
 ENV NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
 ENV ANDROID_NDK_HOME="$NDK_HOME"
 
-# Install Rust with the standard libraries for the four Android architectures
+# Install Rust with the standard libraries for the four Android architectures. The path
+# check would only warn about the Rust of Ubuntu, and HOME about the home folder of root.
 RUN case "$(dpkg --print-architecture)" in \
     amd64) RUST_ARCH="x86_64"; RUSTUP_CHECKSUM="$RUSTUP_CHECKSUM_AMD64" ;; \
     arm64) RUST_ARCH="aarch64"; RUSTUP_CHECKSUM="$RUSTUP_CHECKSUM_ARM64" ;; \
@@ -51,7 +53,7 @@ RUN case "$(dpkg --print-architecture)" in \
     && curl -fsSL "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUST_ARCH-unknown-linux-gnu/rustup-init" > /tmp/rustup-init \
     && echo "$RUSTUP_CHECKSUM /tmp/rustup-init" | sha256sum -c \
     && chmod +x /tmp/rustup-init \
-    && /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" \
+    && HOME=/root RUSTUP_INIT_SKIP_PATH_CHECK=yes /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" \
     && rm /tmp/rustup-init \
     && rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android \
     && rustup set auto-self-update disable \
